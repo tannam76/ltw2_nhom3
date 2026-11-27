@@ -1,6 +1,8 @@
 using CourseManagement.Data;
 using CourseManagement.DTOs.LessonQuestion;
+using CourseManagement.Extensions;
 using CourseManagement.Models;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
@@ -8,115 +10,122 @@ namespace CourseManagement.Controllers;
 
 [ApiController]
 [Route("api/lesson-questions")]
+[Authorize]
 public class LessonQuestionsController(AppDbContext db) : ControllerBase
 {
-    // ── INSTRUCTOR: Quản lý câu hỏi ───────────────────────────────────────────
-
-    /// <summary>GET api/lesson-questions?lessonId=1  — Lấy tất cả câu hỏi của bài học</summary>
     [HttpGet]
     public async Task<ActionResult<IEnumerable<LessonQuestionDto>>> GetByLesson(
         [FromQuery] int lessonId,
-        [FromQuery] bool showCorrect = false)
+        [FromQuery] bool showCorrect = false,
+        CancellationToken cancellationToken = default)
     {
         if (lessonId <= 0)
             return BadRequest(new { message = "lessonId là bắt buộc." });
 
+        var lesson = await db.Lessons.Include(l => l.Course).AsNoTracking().FirstOrDefaultAsync(l => l.Id == lessonId, cancellationToken);
+        if (lesson is null) return NotFound();
+
+        var userId = User.GetUserId();
+        var isOwnerOrAdmin = User.IsAdmin() || lesson.Course.InstructorId == userId;
+        var isEnrolled = await db.Enrollments.AnyAsync(e => e.UserId == userId && e.CourseId == lesson.CourseId, cancellationToken);
+        if (!isOwnerOrAdmin && !isEnrolled && !lesson.IsFreePreview)
+            return Forbid();
+
         var questions = await db.LessonQuestions
+            .AsNoTracking()
             .Include(q => q.Creator)
             .Include(q => q.Options)
             .Where(q => q.LessonId == lessonId)
             .OrderBy(q => q.Order)
-            .ToListAsync();
+            .ToListAsync(cancellationToken);
 
-        return Ok(questions.Select(q => ToDto(q, showCorrect)));
+        return Ok(questions.Select(q => ToDto(q, showCorrect && isOwnerOrAdmin)));
     }
 
-    /// <summary>GET api/lesson-questions/{id}  — Lấy chi tiết câu hỏi</summary>
     [HttpGet("{id:int}")]
-    public async Task<ActionResult<LessonQuestionDto>> GetById(int id, [FromQuery] bool showCorrect = false)
+    public async Task<ActionResult<LessonQuestionDto>> GetById(int id, [FromQuery] bool showCorrect = false, CancellationToken cancellationToken = default)
     {
         var question = await db.LessonQuestions
+            .AsNoTracking()
+            .Include(q => q.Lesson).ThenInclude(l => l.Course)
             .Include(q => q.Creator)
             .Include(q => q.Options)
-            .FirstOrDefaultAsync(q => q.Id == id);
+            .FirstOrDefaultAsync(q => q.Id == id, cancellationToken);
 
-        return question is null ? NotFound() : Ok(ToDto(question, showCorrect));
+        if (question is null) return NotFound();
+
+        var userId = User.GetUserId();
+        var isOwnerOrAdmin = User.IsAdmin() || question.Lesson.Course.InstructorId == userId;
+        return Ok(ToDto(question, showCorrect && isOwnerOrAdmin));
     }
 
-    /// <summary>POST api/lesson-questions  — Instructor tạo câu hỏi mới</summary>
+    [Authorize(Roles = "Instructor,Admin")]
     [HttpPost]
-    public async Task<ActionResult<LessonQuestionDto>> Create(CreateLessonQuestionDto dto)
+    public async Task<ActionResult<LessonQuestionDto>> Create([FromBody] CreateLessonQuestionDto dto, CancellationToken cancellationToken)
     {
-        // Kiểm tra bài học tồn tại
-        var lesson = await db.Lessons.FindAsync(dto.LessonId);
+        var lesson = await db.Lessons.Include(l => l.Course).FirstOrDefaultAsync(l => l.Id == dto.LessonId, cancellationToken);
         if (lesson is null)
             return BadRequest(new { message = "Bài học không tồn tại." });
 
-        // Kiểm tra người tạo tồn tại
-        var creator = await db.Users.FindAsync(dto.CreatorId);
-        if (creator is null)
-            return BadRequest(new { message = "Người tạo không tồn tại." });
+        var currentUserId = User.GetUserId();
+        if (!User.IsAdmin() && lesson.Course.InstructorId != currentUserId)
+            return Forbid();
 
-        // Parse loại câu hỏi
         if (!Enum.TryParse<QuestionType>(dto.Type, ignoreCase: true, out var type))
             return BadRequest(new { message = "Type phải là 'Essay' hoặc 'MultipleChoice'." });
 
-        // Trắc nghiệm bắt buộc có ít nhất 2 đáp án
         if (type == QuestionType.MultipleChoice && dto.Options.Count < 2)
             return BadRequest(new { message = "Câu trắc nghiệm phải có ít nhất 2 lựa chọn." });
 
-        // Trắc nghiệm bắt buộc có đúng 1 đáp án đúng
         if (type == QuestionType.MultipleChoice && dto.Options.Count(o => o.IsCorrect) != 1)
             return BadRequest(new { message = "Câu trắc nghiệm phải có đúng 1 đáp án đúng." });
 
-        // Tự động gán Order nếu không nhập
         int nextOrder = dto.Order > 0
             ? dto.Order
-            : (await db.LessonQuestions
-                .Where(q => q.LessonId == dto.LessonId)
-                .MaxAsync(q => (int?)q.Order) ?? 0) + 1;
+            : (await db.LessonQuestions.Where(q => q.LessonId == dto.LessonId).MaxAsync(q => (int?)q.Order, cancellationToken) ?? 0) + 1;
 
         var question = new LessonQuestion
         {
-            LessonId     = dto.LessonId,
-            CreatorId    = dto.CreatorId,
+            LessonId = dto.LessonId,
+            CreatorId = currentUserId,
             QuestionText = dto.QuestionText.Trim(),
-            Type         = type,
-            Order        = nextOrder,
-            CreatedAt    = DateTime.UtcNow,
-            Options      = type == QuestionType.MultipleChoice
+            Type = type,
+            Order = nextOrder,
+            CreatedAt = DateTime.UtcNow,
+            Options = type == QuestionType.MultipleChoice
                 ? dto.Options.Select((o, i) => new LessonQuestionOption
                 {
-                    Text      = o.Text.Trim(),
+                    Text = o.Text.Trim(),
                     IsCorrect = o.IsCorrect,
-                    Order     = o.Order > 0 ? o.Order : i
+                    Order = o.Order > 0 ? o.Order : i
                 }).ToList()
                 : []
         };
 
         db.LessonQuestions.Add(question);
-        await db.SaveChangesAsync();
+        await db.SaveChangesAsync(cancellationToken);
+        await db.Entry(question).Reference(q => q.Creator).LoadAsync(cancellationToken);
 
-        // Reload để có Creator navigation
-        await db.Entry(question).Reference(q => q.Creator).LoadAsync();
         return CreatedAtAction(nameof(GetById), new { id = question.Id }, ToDto(question, showCorrect: true));
     }
 
-    /// <summary>PUT api/lesson-questions/{id}  — Instructor chỉnh sửa câu hỏi</summary>
+    [Authorize(Roles = "Instructor,Admin")]
     [HttpPut("{id:int}")]
-    public async Task<ActionResult<LessonQuestionDto>> Update(int id, UpdateLessonQuestionDto dto)
+    public async Task<ActionResult<LessonQuestionDto>> Update(int id, [FromBody] UpdateLessonQuestionDto dto, CancellationToken cancellationToken)
     {
         var question = await db.LessonQuestions
+            .Include(q => q.Lesson).ThenInclude(l => l.Course)
             .Include(q => q.Creator)
             .Include(q => q.Options)
-            .FirstOrDefaultAsync(q => q.Id == id);
+            .FirstOrDefaultAsync(q => q.Id == id, cancellationToken);
 
         if (question is null) return NotFound();
+        if (!User.IsAdmin() && question.Lesson.Course.InstructorId != User.GetUserId())
+            return Forbid();
 
         question.QuestionText = dto.QuestionText.Trim();
-        question.Order        = dto.Order > 0 ? dto.Order : question.Order;
+        question.Order = dto.Order > 0 ? dto.Order : question.Order;
 
-        // Cập nhật đáp án nếu là trắc nghiệm
         if (question.Type == QuestionType.MultipleChoice)
         {
             if (dto.Options.Count < 2)
@@ -128,43 +137,47 @@ public class LessonQuestionsController(AppDbContext db) : ControllerBase
             question.Options = dto.Options.Select((o, i) => new LessonQuestionOption
             {
                 LessonQuestionId = question.Id,
-                Text      = o.Text.Trim(),
+                Text = o.Text.Trim(),
                 IsCorrect = o.IsCorrect,
-                Order     = o.Order > 0 ? o.Order : i
+                Order = o.Order > 0 ? o.Order : i
             }).ToList();
         }
 
-        await db.SaveChangesAsync();
+        await db.SaveChangesAsync(cancellationToken);
         return Ok(ToDto(question, showCorrect: true));
     }
 
-    /// <summary>DELETE api/lesson-questions/{id}  — Instructor xóa câu hỏi</summary>
+    [Authorize(Roles = "Instructor,Admin")]
     [HttpDelete("{id:int}")]
-    public async Task<IActionResult> Delete(int id)
+    public async Task<IActionResult> Delete(int id, CancellationToken cancellationToken)
     {
-        var question = await db.LessonQuestions.FindAsync(id);
+        var question = await db.LessonQuestions
+            .Include(q => q.Lesson).ThenInclude(l => l.Course)
+            .FirstOrDefaultAsync(q => q.Id == id, cancellationToken);
+
         if (question is null) return NotFound();
+        if (!User.IsAdmin() && question.Lesson.Course.InstructorId != User.GetUserId())
+            return Forbid();
 
         db.LessonQuestions.Remove(question);
-        await db.SaveChangesAsync();
+        await db.SaveChangesAsync(cancellationToken);
         return NoContent();
     }
 
-    // ── STUDENT: Nộp câu trả lời ─────────────────────────────────────────────
-
-    /// <summary>POST api/lesson-questions/{id}/answer  — Học sinh nộp câu trả lời</summary>
     [HttpPost("{id:int}/answer")]
-    public async Task<ActionResult<LessonQuestionAnswerDto>> SubmitAnswer(int id, SubmitAnswerDto dto)
+    public async Task<ActionResult<LessonQuestionAnswerDto>> SubmitAnswer(int id, [FromBody] SubmitAnswerDto dto, CancellationToken cancellationToken)
     {
         var question = await db.LessonQuestions
+            .Include(q => q.Lesson)
             .Include(q => q.Options)
-            .FirstOrDefaultAsync(q => q.Id == id);
+            .FirstOrDefaultAsync(q => q.Id == id, cancellationToken);
         if (question is null) return NotFound(new { message = "Câu hỏi không tồn tại." });
 
-        var userExists = await db.Users.AnyAsync(u => u.Id == dto.UserId);
-        if (!userExists) return BadRequest(new { message = "Người dùng không tồn tại." });
+        var currentUserId = User.GetUserId();
+        var isEnrolled = User.IsAdmin() || await db.Enrollments.AnyAsync(
+            e => e.UserId == currentUserId && e.CourseId == question.Lesson.CourseId, cancellationToken);
+        if (!isEnrolled) return Forbid();
 
-        // Validate theo loại câu hỏi
         if (question.Type == QuestionType.Essay)
         {
             if (string.IsNullOrWhiteSpace(dto.EssayText))
@@ -178,71 +191,70 @@ public class LessonQuestionsController(AppDbContext db) : ControllerBase
                 return BadRequest(new { message = "Chỉ số đáp án không hợp lệ." });
         }
 
-        // Kiểm tra đã trả lời chưa
         var existing = await db.LessonQuestionAnswers
-            .FirstOrDefaultAsync(a => a.LessonQuestionId == id && a.UserId == dto.UserId);
+            .FirstOrDefaultAsync(a => a.LessonQuestionId == id && a.UserId == currentUserId, cancellationToken);
 
         bool isNew = existing is null;
-
         if (existing is not null)
         {
-            // Cho phép cập nhật câu trả lời
-            existing.EssayText           = dto.EssayText?.Trim();
+            existing.EssayText = dto.EssayText?.Trim();
             existing.SelectedOptionIndex = dto.SelectedOptionIndex;
-            existing.SubmittedAt         = DateTime.UtcNow;
-            existing.Score               = null;  // Reset điểm khi nộp lại
-            existing.InstructorFeedback  = null;
-            existing.GradedAt            = null;
+            existing.SubmittedAt = DateTime.UtcNow;
+            existing.Score = null;
+            existing.InstructorFeedback = null;
+            existing.GradedAt = null;
         }
         else
         {
             existing = new LessonQuestionAnswer
             {
-                LessonQuestionId     = id,
-                UserId               = dto.UserId,
-                EssayText            = dto.EssayText?.Trim(),
-                SelectedOptionIndex  = dto.SelectedOptionIndex,
-                SubmittedAt          = DateTime.UtcNow
+                LessonQuestionId = id,
+                UserId = currentUserId,
+                EssayText = dto.EssayText?.Trim(),
+                SelectedOptionIndex = dto.SelectedOptionIndex,
+                SubmittedAt = DateTime.UtcNow
             };
             db.LessonQuestionAnswers.Add(existing);
         }
 
-        await db.SaveChangesAsync();
+        await db.SaveChangesAsync(cancellationToken);
 
-        // Tính kết quả cho trắc nghiệm
         bool? isCorrect = null;
         if (question.Type == QuestionType.MultipleChoice)
         {
-            var correctOption = question.Options.OrderBy(o => o.Order).FirstOrDefault(o => o.IsCorrect);
-            int correctIndex  = question.Options.OrderBy(o => o.Order).ToList().IndexOf(correctOption!);
+            var ordered = question.Options.OrderBy(o => o.Order).ToList();
+            var correctOption = ordered.FirstOrDefault(o => o.IsCorrect);
+            int correctIndex = correctOption is null ? -1 : ordered.IndexOf(correctOption);
             isCorrect = existing.SelectedOptionIndex == correctIndex;
         }
 
-        await db.Entry(existing).Reference(a => a.User).LoadAsync();
-
+        await db.Entry(existing).Reference(a => a.User).LoadAsync(cancellationToken);
         return isNew
             ? CreatedAtAction(nameof(GetAnswers), new { id }, ToAnswerDto(existing, isCorrect))
             : Ok(ToAnswerDto(existing, isCorrect));
     }
 
-    // ── INSTRUCTOR: Xem & chấm điểm bài làm ─────────────────────────────────
-
-    /// <summary>GET api/lesson-questions/{id}/answers  — Xem tất cả câu trả lời</summary>
+    [Authorize(Roles = "Instructor,Admin")]
     [HttpGet("{id:int}/answers")]
-    public async Task<ActionResult<IEnumerable<LessonQuestionAnswerDto>>> GetAnswers(int id)
+    public async Task<ActionResult<IEnumerable<LessonQuestionAnswerDto>>> GetAnswers(int id, CancellationToken cancellationToken)
     {
         var question = await db.LessonQuestions
+            .AsNoTracking()
+            .Include(q => q.Lesson).ThenInclude(l => l.Course)
             .Include(q => q.Options)
-            .FirstOrDefaultAsync(q => q.Id == id);
+            .FirstOrDefaultAsync(q => q.Id == id, cancellationToken);
         if (question is null) return NotFound();
 
+        if (!User.IsAdmin() && question.Lesson.Course.InstructorId != User.GetUserId())
+            return Forbid();
+
         var answers = await db.LessonQuestionAnswers
+            .AsNoTracking()
             .Include(a => a.User)
             .Where(a => a.LessonQuestionId == id)
             .OrderByDescending(a => a.SubmittedAt)
-            .ToListAsync();
+            .ToListAsync(cancellationToken);
 
-        // Tính isCorrect cho trắc nghiệm
         int? correctIndex = null;
         if (question.Type == QuestionType.MultipleChoice)
         {
@@ -255,97 +267,98 @@ public class LessonQuestionsController(AppDbContext db) : ControllerBase
         {
             bool? isCorrect = question.Type == QuestionType.MultipleChoice
                 ? a.SelectedOptionIndex == correctIndex
-                : (bool?)null;
+                : null;
             return ToAnswerDto(a, isCorrect);
         }));
     }
 
-    /// <summary>GET api/lesson-questions/{id}/answers/user/{userId}  — Xem câu trả lời của 1 học sinh</summary>
-    [HttpGet("{id:int}/answers/user/{userId:int}")]
-    public async Task<ActionResult<LessonQuestionAnswerDto>> GetAnswerByUser(int id, int userId)
+    [HttpGet("{id:int}/answers/my")]
+    public async Task<ActionResult<LessonQuestionAnswerDto>> GetMyAnswer(int id, CancellationToken cancellationToken)
     {
+        var userId = User.GetUserId();
         var question = await db.LessonQuestions
+            .AsNoTracking()
             .Include(q => q.Options)
-            .FirstOrDefaultAsync(q => q.Id == id);
+            .FirstOrDefaultAsync(q => q.Id == id, cancellationToken);
         if (question is null) return NotFound();
 
         var answer = await db.LessonQuestionAnswers
+            .AsNoTracking()
             .Include(a => a.User)
-            .FirstOrDefaultAsync(a => a.LessonQuestionId == id && a.UserId == userId);
-        if (answer is null) return NotFound(new { message = "Học sinh chưa trả lời câu này." });
+            .FirstOrDefaultAsync(a => a.LessonQuestionId == id && a.UserId == userId, cancellationToken);
+        if (answer is null) return NotFound(new { message = "Bạn chưa trả lời câu này." });
 
         bool? isCorrect = null;
         if (question.Type == QuestionType.MultipleChoice)
         {
             var ordered = question.Options.OrderBy(o => o.Order).ToList();
             var correct = ordered.FirstOrDefault(o => o.IsCorrect);
-            int cIdx    = correct is null ? -1 : ordered.IndexOf(correct);
-            isCorrect   = answer.SelectedOptionIndex == cIdx;
+            int cIdx = correct is null ? -1 : ordered.IndexOf(correct);
+            isCorrect = answer.SelectedOptionIndex == cIdx;
         }
 
         return Ok(ToAnswerDto(answer, isCorrect));
     }
 
-    /// <summary>PATCH api/lesson-questions/answers/{answerId}/grade  — Instructor chấm điểm tự luận</summary>
+    [Authorize(Roles = "Instructor,Admin")]
     [HttpPatch("answers/{answerId:int}/grade")]
-    public async Task<ActionResult<LessonQuestionAnswerDto>> GradeAnswer(int answerId, GradeAnswerDto dto)
+    public async Task<ActionResult<LessonQuestionAnswerDto>> GradeAnswer(int answerId, [FromBody] GradeAnswerDto dto, CancellationToken cancellationToken)
     {
         var answer = await db.LessonQuestionAnswers
             .Include(a => a.User)
-            .Include(a => a.LessonQuestion)
-            .FirstOrDefaultAsync(a => a.Id == answerId);
+            .Include(a => a.LessonQuestion).ThenInclude(q => q.Lesson).ThenInclude(l => l.Course)
+            .FirstOrDefaultAsync(a => a.Id == answerId, cancellationToken);
 
         if (answer is null) return NotFound();
+        if (!User.IsAdmin() && answer.LessonQuestion.Lesson.Course.InstructorId != User.GetUserId())
+            return Forbid();
 
         if (answer.LessonQuestion.Type != QuestionType.Essay)
             return BadRequest(new { message = "Chỉ chấm điểm thủ công cho câu tự luận." });
 
-        answer.Score              = dto.Score;
+        answer.Score = dto.Score;
         answer.InstructorFeedback = dto.Feedback?.Trim();
-        answer.GradedAt           = DateTime.UtcNow;
+        answer.GradedAt = DateTime.UtcNow;
 
-        await db.SaveChangesAsync();
+        await db.SaveChangesAsync(cancellationToken);
         return Ok(ToAnswerDto(answer, isCorrect: null));
     }
-
-    // ── Helpers ───────────────────────────────────────────────────────────────
 
     private static LessonQuestionDto ToDto(LessonQuestion q, bool showCorrect)
     {
         var ordered = q.Options.OrderBy(o => o.Order).ToList();
         return new LessonQuestionDto
         {
-            Id           = q.Id,
-            LessonId     = q.LessonId,
-            CreatorId    = q.CreatorId,
-            CreatorName  = q.Creator?.FullName ?? string.Empty,
+            Id = q.Id,
+            LessonId = q.LessonId,
+            CreatorId = q.CreatorId,
+            CreatorName = q.Creator?.FullName ?? string.Empty,
             QuestionText = q.QuestionText,
-            Type         = q.Type.ToString(),
-            Order        = q.Order,
-            CreatedAt    = q.CreatedAt,
-            Options      = ordered.Select(o => new LessonQuestionOptionDto
+            Type = q.Type.ToString(),
+            Order = q.Order,
+            CreatedAt = q.CreatedAt,
+            Options = ordered.Select(o => new LessonQuestionOptionDto
             {
-                Id        = o.Id,
-                Text      = o.Text,
-                Order     = o.Order,
-                IsCorrect = showCorrect ? o.IsCorrect : null   // ẩn với học sinh
+                Id = o.Id,
+                Text = o.Text,
+                Order = o.Order,
+                IsCorrect = showCorrect ? o.IsCorrect : null
             }).ToList()
         };
     }
 
-    private static LessonQuestionAnswerDto ToAnswerDto(LessonQuestionAnswer a, bool? isCorrect) =>
-        new()
-        {
-            Id                  = a.Id,
-            LessonQuestionId    = a.LessonQuestionId,
-            UserId              = a.UserId,
-            UserName            = a.User?.FullName ?? string.Empty,
-            EssayText           = a.EssayText,
-            SelectedOptionIndex = a.SelectedOptionIndex,
-            IsCorrect           = isCorrect,
-            Score               = a.Score,
-            InstructorFeedback  = a.InstructorFeedback,
-            SubmittedAt         = a.SubmittedAt,
-            GradedAt            = a.GradedAt
-        };
+    private static LessonQuestionAnswerDto ToAnswerDto(LessonQuestionAnswer a, bool? isCorrect) => new()
+    {
+        Id = a.Id,
+        LessonQuestionId = a.LessonQuestionId,
+        UserId = a.UserId,
+        UserName = a.User?.FullName ?? string.Empty,
+        EssayText = a.EssayText,
+        SelectedOptionIndex = a.SelectedOptionIndex,
+        IsCorrect = isCorrect,
+        Score = a.Score,
+        InstructorFeedback = a.InstructorFeedback,
+        SubmittedAt = a.SubmittedAt,
+        GradedAt = a.GradedAt
+    };
 }

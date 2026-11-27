@@ -1,11 +1,14 @@
+using System.Reflection;
 using System.Security.Claims;
 using System.Text;
+using System.Threading.RateLimiting;
 using CourseManagement.Data;
 using CourseManagement.Middleware;
 using CourseManagement.Repositories;
 using CourseManagement.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi;
@@ -37,19 +40,10 @@ try
             "Both AdminSeed:Email and AdminSeed:Password must be configured together.");
     }
 
-    // 1. Đọc thông tin Jwt từ appsettings.json (hỗ trợ cả JwtSettings lẫn Jwt)
-    var jwtSettings = builder.Configuration.GetSection("JwtSettings");
-    var jwtKey = jwtSettings["SecretKey"]
-        ?? builder.Configuration["Jwt:Key"]
-        ?? "CourseManagement_SuperSecretKey_ForJwtToken_2026!@#$MustBeAtLeast32Bytes";
-    var jwtIssuer = jwtSettings["Issuer"]
-        ?? builder.Configuration["Jwt:Issuer"]
-        ?? "CourseManagementAPI";
-    var jwtAudience = jwtSettings["Audience"]
-        ?? builder.Configuration["Jwt:Audience"]
-        ?? "CourseManagementClient";
+    var jwtKey = JwtOptionsHelper.ResolveSigningKey(builder.Configuration, builder.Environment);
+    var jwtIssuer = JwtOptionsHelper.ResolveIssuer(builder.Configuration);
+    var jwtAudience = JwtOptionsHelper.ResolveAudience(builder.Configuration);
 
-    // 2. Cấu hình dịch vụ Authentication với JwtBearer
     builder.Services.AddAuthentication(options =>
     {
         options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
@@ -74,11 +68,36 @@ try
     });
 
     builder.Services.AddAuthorization();
+    builder.Services.AddMemoryCache();
 
-    // 3. Cấu hình Swagger kèm khung nhập Token JWT
+    // Rate limiting (fixed window for Auth endpoints + global sliding window)
+    builder.Services.AddRateLimiter(options =>
+    {
+        options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+        options.AddFixedWindowLimiter("auth", limiter =>
+        {
+            limiter.PermitLimit = 20;
+            limiter.Window = TimeSpan.FromMinutes(1);
+            limiter.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+            limiter.QueueLimit = 0;
+        });
+    });
+
     builder.Services.AddSwaggerGen(options =>
     {
-        options.SwaggerDoc("v1", new() { Title = "Course Management API", Version = "v1" });
+        options.SwaggerDoc("v1", new()
+        {
+            Title = "CourseManagement LMS API",
+            Version = "v1",
+            Description = "RESTful API cho hệ thống Quản lý Khóa học Trực tuyến (LMS)"
+        });
+
+        var xmlFile = $"{Assembly.GetExecutingAssembly().GetName().Name}.xml";
+        var xmlPath = Path.Combine(AppContext.BaseDirectory, xmlFile);
+        if (File.Exists(xmlPath))
+        {
+            options.IncludeXmlComments(xmlPath);
+        }
 
         options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
         {
@@ -87,7 +106,7 @@ try
             Scheme = "Bearer",
             BearerFormat = "JWT",
             In = ParameterLocation.Header,
-            Description = "Nhập AccessToken vào ô bên dưới (Swagger sẽ tự thêm tiền tố 'Bearer '):"
+            Description = "Nhập AccessToken JWT (không cần tiền tố 'Bearer '):"
         });
 
         options.AddSecurityRequirement(doc => new OpenApiSecurityRequirement
@@ -96,19 +115,32 @@ try
         });
     });
 
-    // 4. Đăng ký DbContext và CORS
     builder.Services.AddDbContext<AppDbContext>(options =>
         options.UseSqlServer(connectionString));
 
+    var allowedOriginsRaw = builder.Configuration["Cors:AllowedOrigins"]
+        ?? "http://localhost:5173,http://localhost:3000,http://localhost:5023";
+    var allowedOrigins = allowedOriginsRaw
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
     builder.Services.AddCors(options =>
     {
-        options.AddPolicy("Frontend", policy => policy
-            .AllowAnyOrigin()
-            .AllowAnyHeader()
-            .AllowAnyMethod());
+        options.AddPolicy("Frontend", policy =>
+        {
+            if (allowedOrigins.Contains("*"))
+            {
+                policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod();
+            }
+            else
+            {
+                policy.WithOrigins(allowedOrigins)
+                    .AllowAnyHeader()
+                    .AllowAnyMethod()
+                    .AllowCredentials();
+            }
+        });
     });
 
-    // 5. Đăng ký Dependency Injection cho Services & Repositories
     builder.Services.AddControllers()
         .ConfigureApiBehaviorOptions(options =>
         {
@@ -116,7 +148,8 @@ try
             {
                 var errors = context.ModelState
                     .Where(e => e.Value?.Errors.Count > 0)
-                    .SelectMany(e => e.Value!.Errors.Select(x => string.IsNullOrWhiteSpace(x.ErrorMessage) ? "Dữ liệu không đúng định dạng." : x.ErrorMessage))
+                    .SelectMany(e => e.Value!.Errors.Select(x =>
+                        string.IsNullOrWhiteSpace(x.ErrorMessage) ? "Dữ liệu không đúng định dạng." : x.ErrorMessage))
                     .ToList();
 
                 var response = new CourseManagement.DTOs.Common.ErrorResponse
@@ -137,73 +170,65 @@ try
     builder.Services.AddScoped<IUserService, UserService>();
     builder.Services.AddScoped<IFileRepository, FileRepository>();
     builder.Services.AddScoped<IFileService, FileService>();
+    builder.Services.AddScoped<IQuestionRepository, QuestionRepository>();
     builder.Services.AddScoped<ILessonQuestionGeneratorService, LessonQuestionGeneratorService>();
+    builder.Services.AddScoped<IAuditService, AuditService>();
+    builder.Services.AddScoped<INotificationService, NotificationService>();
+    builder.Services.AddScoped<IPaymentService, SandboxPaymentService>();
+    builder.Services.AddScoped<ICertificateService, CertificateService>();
 
     var app = builder.Build();
 
-    // 6. Pipeline: Exception Handling & Request Logging đặt đầu tiên
     app.UseExceptionHandling();
     app.UseRequestLogging();
 
-    if (app.Environment.IsDevelopment())
+    // Auto-migrate & seed database cleanly on startup when relational DB is configured
+    using (var scope = app.Services.CreateScope())
     {
-        using var scope = app.Services.CreateScope();
         var ctx = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         try
         {
-            ctx.Database.EnsureCreated();
-
-            ctx.Database.ExecuteSqlRaw(@"
-                IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[StoredFiles]') AND type = 'U')
-                BEGIN
-                    CREATE TABLE [dbo].[StoredFiles] (
-                        [Id]          INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-                        [FileName]    NVARCHAR(255)     NOT NULL,
-                        [ContentType] NVARCHAR(100)     NOT NULL,
-                        [Content]     VARBINARY(MAX)    NOT NULL,
-                        [Length]      BIGINT            NOT NULL DEFAULT 0,
-                        [UploadedAt]  DATETIME2         NOT NULL DEFAULT GETUTCDATE()
-                    );
-                END");
-
-            if (!string.IsNullOrWhiteSpace(adminEmail)
-                && !string.IsNullOrWhiteSpace(adminPassword)
-                && !ctx.Users.Any(user => user.Role == "Admin"))
+            if (ctx.Database.IsRelational())
             {
-                ctx.Users.Add(new CourseManagement.Models.User
-                {
-                    FullName = "Administrator",
-                    Email = adminEmail,
-                    PasswordHash = UserService.HashPassword(adminPassword),
-                    Role = "Admin",
-                    CreatedAt = DateTime.UtcNow
-                });
-                ctx.SaveChanges();
+                await ctx.Database.MigrateAsync();
             }
+            else
+            {
+                await ctx.Database.EnsureCreatedAsync();
+            }
+
+            await DbSeeder.SeedAsync(ctx, app.Configuration, app.Environment.IsDevelopment());
         }
-        catch
+        catch (Exception ex)
         {
-            // Keep the existing development-only startup behavior when the database is unavailable.
+            Log.Warning(ex, "Không thể kết nối/migrate database khi khởi động.");
         }
     }
 
-    app.UseSwagger();
-    app.UseSwaggerUI();
+    if (app.Environment.IsDevelopment() || builder.Configuration.GetValue<bool>("EnableSwagger"))
+    {
+        app.UseSwagger();
+        app.UseSwaggerUI();
+    }
 
-    app.UseHttpsRedirection();
+    if (!app.Environment.IsDevelopment())
+    {
+        app.UseHttpsRedirection();
+    }
+
     app.UseCors("Frontend");
+    app.UseRateLimiter();
     app.UseAuthentication();
     app.UseAuthorization();
 
     app.UseDefaultFiles();
     app.UseStaticFiles();
-    app.MapGet("/home", () => Results.Redirect("/home.html"));
-    app.MapGet("/study", () => Results.Redirect("/study.html"));
+    app.MapGet("/health", () => Results.Ok(new { status = "healthy", utc = DateTime.UtcNow }));
     app.MapControllers();
 
     app.Run();
 }
-catch (Exception ex)
+catch (Exception ex) when (ex is not HostAbortedException)
 {
     Log.Fatal(ex, "Ứng dụng dừng bất thường khi khởi động.");
 }
@@ -211,3 +236,5 @@ finally
 {
     Log.CloseAndFlush();
 }
+
+public partial class Program;

@@ -2,6 +2,7 @@ bin/
 obj/
 .vs/
 .vscode/
+.idea/
 *.user
 *.suo
 *.cache
@@ -9,3 +10,17 @@ obj/
 *.dll
 *.log
 Logs/
+logs/
+.env
+.env.local
+appsettings.Production.json
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+e2e/node_modules/
+e2e/test-results/
+e2e/playwright-report/
+TestResults/
+coverage/
+wwwroot/uploads/

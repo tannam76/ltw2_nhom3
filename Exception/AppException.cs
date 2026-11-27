@@ -35,6 +35,14 @@ namespace CourseManagement.Exceptions
         }
     }
 
+    public class ForbiddenException : AppException
+    {
+        public ForbiddenException(string message)
+            : base(message, StatusCodes.Status403Forbidden)
+        {
+        }
+    }
+
     public class ConflictException : AppException
     {
         public ConflictException(string message)
@@ -57,6 +65,9 @@ namespace ProjectAPIdemo.Exceptions
 
     public class UnauthorizedException(string message)
         : CourseManagement.Exceptions.UnauthorizedException(message);
+
+    public class ForbiddenException(string message)
+        : CourseManagement.Exceptions.ForbiddenException(message);
 
     public class ConflictException(string message)
         : CourseManagement.Exceptions.ConflictException(message);

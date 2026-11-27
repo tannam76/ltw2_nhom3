@@ -13,6 +13,7 @@ public class UserRepository(AppDbContext db) : IUserRepository
     {
         return await db.Users
             .AsNoTracking()
+            .Include(u => u.UserRoles).ThenInclude(ur => ur.Role)
             .OrderBy(user => user.FullName)
             .ToListAsync();
     }
@@ -21,7 +22,10 @@ public class UserRepository(AppDbContext db) : IUserRepository
     {
         var pageNumber = Math.Max(1, queryParams.PageNumber);
         var pageSize = Math.Clamp(queryParams.PageSize, 1, MaxPageSize);
-        var query = db.Users.AsNoTracking().AsQueryable();
+        var query = db.Users
+            .AsNoTracking()
+            .Include(u => u.UserRoles).ThenInclude(ur => ur.Role)
+            .AsQueryable();
 
         if (!string.IsNullOrWhiteSpace(queryParams.SearchTerm))
         {
@@ -34,7 +38,7 @@ public class UserRepository(AppDbContext db) : IUserRepository
         if (!string.IsNullOrWhiteSpace(queryParams.Role))
         {
             var role = queryParams.Role.Trim();
-            query = query.Where(user => user.Role == role);
+            query = query.Where(user => user.Role == role || user.UserRoles.Any(ur => ur.Role.Name == role));
         }
 
         var orderedQuery = queryParams.SortBy?.Trim().ToLowerInvariant() switch
@@ -45,6 +49,9 @@ public class UserRepository(AppDbContext db) : IUserRepository
             "createdat" => queryParams.IsDescending
                 ? query.OrderByDescending(user => user.CreatedAt)
                 : query.OrderBy(user => user.CreatedAt),
+            "role" => queryParams.IsDescending
+                ? query.OrderByDescending(user => user.Role)
+                : query.OrderBy(user => user.Role),
             _ => queryParams.IsDescending
                 ? query.OrderByDescending(user => user.FullName)
                 : query.OrderBy(user => user.FullName)
@@ -68,9 +75,23 @@ public class UserRepository(AppDbContext db) : IUserRepository
         return await db.Users.FirstOrDefaultAsync(user => user.Id == id);
     }
 
+    public async Task<User?> GetByIdWithRolesAsync(int id)
+    {
+        return await db.Users
+            .Include(u => u.UserRoles).ThenInclude(ur => ur.Role)
+            .FirstOrDefaultAsync(user => user.Id == id);
+    }
+
     public async Task<User?> GetByEmailAsync(string email)
     {
         return await db.Users.FirstOrDefaultAsync(user => user.Email == email);
+    }
+
+    public async Task<User?> GetByEmailWithRolesAsync(string email)
+    {
+        return await db.Users
+            .Include(u => u.UserRoles).ThenInclude(ur => ur.Role)
+            .FirstOrDefaultAsync(user => user.Email == email);
     }
 
     public async Task AddAsync(User user)

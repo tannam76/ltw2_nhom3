@@ -224,6 +224,10 @@ try
     app.UseDefaultFiles();
     app.UseStaticFiles();
     app.MapGet("/health", () => Results.Ok(new { status = "healthy", utc = DateTime.UtcNow }));
+    if (app.Environment.IsDevelopment() || builder.Configuration.GetValue<bool>("EnableSwagger"))
+    {
+        app.MapGet("/", () => Results.Redirect("/swagger"));
+    }
     app.MapControllers();
 
     app.Run();

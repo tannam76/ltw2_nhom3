@@ -26,7 +26,7 @@ const emptyLesson: LessonForm = {
   isPublished: true,
 };
 
-export function AdminCurriculumPage() {
+export function AdminCurriculumPage({ backTo = '/admin/courses', backLabel = 'Quay lại danh sách khóa học' }: { backTo?: string; backLabel?: string } = {}) {
   const { courseId: courseIdParam } = useParams<{ courseId: string }>();
   const courseId = Number(courseIdParam);
   const toast = useToast();
@@ -144,7 +144,7 @@ export function AdminCurriculumPage() {
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <div>
-        <Link to="/admin/courses" className="inline-flex items-center gap-2 text-sm font-semibold text-blue-700"><ArrowLeft className="h-4 w-4" />Quay lại danh sách khóa học</Link>
+        <Link to={backTo} className="inline-flex items-center gap-2 text-sm font-semibold text-blue-700"><ArrowLeft className="h-4 w-4" />{backLabel}</Link>
         <h1 className="mt-4 text-2xl font-extrabold">Nội dung khóa học</h1>
         <p className="mt-1 text-sm text-slate-500">{courseQuery.data.title} · Thêm chương, bài học và URL video</p>
       </div>

@@ -22,6 +22,7 @@ import { AdminCoursesPage } from './pages/AdminCoursesPage';
 import { AdminCurriculumPage } from './pages/AdminCurriculumPage';
 import { CertificatesPage, NotificationsPage, ProfilePage, StudentDashboardPage, StudentCoursesPage, WishlistPage } from './pages/StudentPages';
 import { LearnPage } from './pages/LearnPage';
+import { InstructorCoursesPage } from './pages/InstructorCoursesPage';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -82,12 +83,17 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
                       <DashboardLayout
                         title="Kênh giảng viên"
                         accentLabel="Instructor"
-                        navItems={[{ to: '/instructor', label: 'Tổng quan', icon: null, end: true }] as NavItem[]}
+                        navItems={[
+                          { to: '/instructor', label: 'Tổng quan', icon: null, end: true },
+                          { to: '/instructor/courses', label: 'Khóa học của tôi', icon: null },
+                        ] as NavItem[]}
                       />
                     </ProtectedRoute>
                   }
                 >
                   <Route index element={<InstructorDashboardPage />} />
+                  <Route path="courses" element={<InstructorCoursesPage />} />
+                  <Route path="courses/:courseId/content" element={<AdminCurriculumPage backTo="/instructor/courses" backLabel="Quay lại khóa học của tôi" />} />
                 </Route>
                 <Route
                   path="/admin/*"

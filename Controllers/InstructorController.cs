@@ -126,7 +126,7 @@ public class InstructorController(AppDbContext db) : ControllerBase
             .Include(c => c.Instructor)
             .Include(c => c.Category)
             .Include(c => c.Lessons)
-            .Where(c => c.InstructorId == instructorId);
+            .Where(c => User.IsAdmin() || c.InstructorId == instructorId);
 
         if (!string.IsNullOrWhiteSpace(status) && Enum.TryParse<CourseStatus>(status, true, out var parsedStatus))
         {
